@@ -84,6 +84,43 @@ static uint32_t rx_addr = 0;
 // Used by ethernet_poll()
 static uint32_t rx_prev_pkt_ptr = 0;
 
+// Number of packets dropped by the RX ISR because the packet-pointer ring
+// was full (poll loop hasn't drained quickly enough). Diagnostic counter
+// surfaced via netif_rmii_ethernet_rx_drops().
+static volatile uint32_t rx_drop_count = 0;
+
+uint32_t netif_rmii_ethernet_rx_drops(void) {
+    return rx_drop_count;
+}
+
+// Pure-diagnostic counters for "did packet X reach this layer?". No
+// behavioural change. Used to disambiguate where a TCP reconnect SYN
+// gets lost on cable cycle: rx_frames climbs only if the rmii driver
+// handed something up to lwIP; tx_attempts climbs only if lwIP called
+// our linkoutput (i.e. lwIP wanted to send a SYN-ACK reply).
+volatile uint32_t g_rmii_rx_frames    = 0;
+volatile uint32_t g_rmii_tx_attempts  = 0;
+
+// Finer-grained RX classification. Post-cable-cycle on Fritz!Box, the
+// existing counters showed: rx_frames climbing (broadcasts), acpt
+// frozen, and ALL lwIP drop counters flat. That means SYNs aren't
+// being dropped by IP/TCP layers — they aren't reaching them. These
+// counters split the picture:
+//   rx_to_us  — frame's dest MAC matches our hwaddr (i.e. switch is
+//               forwarding unicast to our port). If this stays flat
+//               while broadcasts climb, the switch's MAC table doesn't
+//               know us — gARP didn't take, or PHY isn't actually
+//               linked despite BSR claiming it is.
+//   rx_tcp_syn — TCP SYN to us specifically. If this climbs but acpt
+//                doesn't, lwIP is dropping SYNs without crediting any
+//                of its standard drop counters (likely netif state).
+volatile uint32_t g_rmii_rx_to_us     = 0;
+volatile uint32_t g_rmii_rx_tcp_syn   = 0;
+
+// Frames the PIO RX SM clocked in but whose FCS didn't match. Climbs
+// rapidly when the RX SM is out of phase with the PHY's RX_DV.
+volatile uint32_t g_rmii_rx_crc_errors = 0;
+
 // Max Ethernet frame size is:
 // mac src + mac dst + type + payload + crc
 //    6         6        2      1500     4 = 1518
@@ -445,11 +482,17 @@ static void state_alpha(enum md_pin_states state) {
 }
 #endif
 
-// Interrupt service routine, called on falling edge of MD clock 
+// Interrupt service routine, called on falling edge of MD clock
 // Pushes command bits during non MD_DATA states, read/writes during.
 // Note: MSB data is sent first
 static void netif_rmii_ethernet_mdc_falling() {
   uint32_t bit;
+  // Diagnostic: count ISR fires. MDC runs at the configured PWM
+  // frequency (25 kHz currently → ~25,000/s expected). If observed
+  // rate is lower than expected, some other ISR or a critical section
+  // with interrupts disabled is preempting MDC and we're losing edges.
+  extern volatile uint32_t g_mdc_isr_fires;
+  g_mdc_isr_fires++;
 
 #ifdef MD_STATE_DEBUG
   state_alpha(md_state);
@@ -649,9 +692,40 @@ uint32_t netif_rmii_ethernet_mdio_read_nb(uint addr, uint reg) {
   // Start mdio to update read data for next time
   md_sm_start(addr, reg, 0, MD_READ, 0);
 
+  // Diagnostic: count valid responses (NOT the -1 "first call, no
+  // previous value yet" sentinel) and the 0xFFFF bad-read pattern.
+  // Forward-declared in main.c's [min] heartbeat / diag.c.
+  extern volatile uint32_t g_mdio_total_reads;
+  extern volatile uint32_t g_mdio_bad_reads;
+  if (ret_val != (uint32_t)-1) {
+    g_mdio_total_reads++;
+    if ((ret_val & 0xFFFF) == 0xFFFF) g_mdio_bad_reads++;
+  }
   return ret_val;
 }
 
+
+// Diagnostic counters for MDIO comms reliability. We've observed
+// BSR=0xFFFF reads in unrelated contexts (post-PHY-soft-reset,
+// post-long-PowerDown, occasionally during normal poll). 0xFFFF is
+// the "PHY tristated MDIO + pullup wins" pattern — it can mean either
+// a genuine PHY-not-ready state OR our bit-bang state machine lost
+// sync. The bad/total ratio over a steady 60 s baseline tells us
+// which: low ratio → genuine PHY; high ratio → our bit-bang is
+// flaky and recovery primitives that depend on BSR observations are
+// built on sand.
+volatile uint32_t g_mdio_total_reads = 0;
+volatile uint32_t g_mdio_bad_reads   = 0;
+// MDC ISR fires — bumped every netif_rmii_ethernet_mdc_falling. At
+// MDC = 25 kHz this should fire 25,000/s. If actual rate is lower,
+// some other ISR (PIO TX EOF, etc.) or a save_and_disable_interrupts
+// section is eating MDC edges, which loses bits in the bit-bang
+// transaction → 0xFFFF reads.
+volatile uint32_t g_mdc_isr_fires    = 0;
+uint32_t netif_rmii_ethernet_mdio_total_reads(void) { return g_mdio_total_reads; }
+uint32_t netif_rmii_ethernet_mdio_bad_reads(void)   { return g_mdio_bad_reads; }
+uint32_t netif_rmii_ethernet_mdc_isr_fires(void)    { return g_mdc_isr_fires; }
+uint32_t netif_rmii_ethernet_rx_crc_errors(void)    { return g_rmii_rx_crc_errors; }
 
 // Blocking MDIO read
 uint16_t netif_rmii_ethernet_mdio_read(uint addr, uint reg) {
@@ -660,7 +734,10 @@ uint16_t netif_rmii_ethernet_mdio_read(uint addr, uint reg) {
   md_sm_start(addr, reg, 0, MD_READ, 1);
 
   // Lower bits of response contain register data
-  return (uint16_t)md_rd_return;
+  uint16_t v = (uint16_t)md_rd_return;
+  g_mdio_total_reads++;
+  if (v == 0xFFFF) g_mdio_bad_reads++;
+  return v;
 }
 
 // Non-blocking MDIO write
@@ -681,10 +758,18 @@ void netif_rmii_ethernet_mdio_write(uint addr, uint reg, uint val) {
 
 uint32_t max_cmd = 5;
 
+// Forward decl for the diagnostic counter (defined further up but
+// referenced here, before its definition in source order).
+extern volatile uint32_t g_rmii_tx_attempts;
+
 // Get packet from pbuf, add CRC, put in DMA buffer for transmit
 static err_t netif_rmii_ethernet_output(struct netif *netif, struct pbuf *p) {
   uint32_t curr_cmd;
   uint32_t tx_next_pkt_ptr;
+
+  // Pure-diagnostic. Bumped at the entry — proves lwIP reached the
+  // driver. Anything below that fails would be a deeper-layer wedge.
+  g_rmii_tx_attempts++;
 
   // Test to see if there's space in the buffer for the packet
   // Pbuf length does not include CRC bytes, nor pkt length bytes
@@ -811,12 +896,19 @@ static void __not_in_flash_func(netif_rmii_ethernet_eof_isr)() {
 
   // Only save packets with good length
   if ((rx_packet_byte_count > 63) && (rx_packet_byte_count < 1519)) {
-    // Save start/len in packet pointer ring buffer
-    rx_pkt_ptr[rx_curr_pkt_ptr].pkt_addr = prev_rx_addr;
-    rx_pkt_ptr[rx_curr_pkt_ptr].pkt_len = rx_packet_byte_count;
-
-    // Bump pointer
-    rx_curr_pkt_ptr = (rx_curr_pkt_ptr + 1) & RX_NUM_MASK;
+    // If the next slot would land on the unread tail, the ring is full —
+    // drop the packet rather than overwriting a pointer the poll loop
+    // hasn't consumed yet. Overwriting leaves a stale (addr, len) in the
+    // ring that later points at new DMA bytes, which has caused hard-
+    // faults inside lwIP processing the resulting garbage frame.
+    uint32_t next_slot = (rx_curr_pkt_ptr + 1) & RX_NUM_MASK;
+    if (next_slot == rx_prev_pkt_ptr) {
+      rx_drop_count++;
+    } else {
+      rx_pkt_ptr[rx_curr_pkt_ptr].pkt_addr = prev_rx_addr;
+      rx_pkt_ptr[rx_curr_pkt_ptr].pkt_len = rx_packet_byte_count;
+      rx_curr_pkt_ptr = next_slot;
+    }
   }
 
   // Clear PIO received packet flag
@@ -1215,21 +1307,25 @@ static err_t netif_rmii_ethernet_low_init(struct netif *netif) {
   dma_channel_start(rx_chain_chan);
 
 #ifdef GENERATE_MDIO_CLK
-  // Setup 50 kHz clock for MDIO clock 
-  // First, enable PWM
+  // MDC clock for MDIO. Was 50 kHz (period 20 µs); lowered to 25 kHz
+  // (period 40 µs) because the 50 kHz period is too tight: any other
+  // ISR or save_and_disable_interrupts() section running >20 µs
+  // would eat an MDC falling-edge IRQ, causing the bit-bang state
+  // machine to lose sync and produce 0xFFFF reads. The TX path's
+  // irq_save block (~line 794) and the PIO EOF ISR are the obvious
+  // suspects. 25 kHz still fits comfortably under the LAN8720A's
+  // 2.5 MHz max and only doubles MDIO transaction time
+  // (~1.3 → 2.6 ms per BSR poll, fired at 500 ms cadence — negligible).
   gpio_set_function(PICO_RMII_ETHERNET_MDC_PIN, GPIO_FUNC_PWM);
   pwm_config pwm_cnfg = pwm_get_default_config();
   uint32_t pwm_slice_num = pwm_gpio_to_slice_num(PICO_RMII_ETHERNET_MDC_PIN);
 
-  // Set PWM clock to 10 MHz
+  // PWM clock at 10 MHz, wrap at 400 → 25 kHz / 50 % duty.
   float div_10M = (float)clock_get_hz(clk_sys)/10000000;
   pwm_config_set_clkdiv(&pwm_cnfg, div_10M);
-
-  // Divide 10 MHz clock by 200 to get 50 kHz                           
-  // Wrap at count of 200, level at 100 to give 50 kHz/50% duty cycle
-  pwm_config_set_wrap(&pwm_cnfg, 199);
+  pwm_config_set_wrap(&pwm_cnfg, 399);
   pwm_init(pwm_slice_num, &pwm_cnfg, true);
-  pwm_set_gpio_level(PICO_RMII_ETHERNET_MDC_PIN, 100);
+  pwm_set_gpio_level(PICO_RMII_ETHERNET_MDC_PIN, 200);
 #endif
 
   // Setup MDIO pin
@@ -1283,11 +1379,12 @@ static err_t netif_rmii_ethernet_low_init(struct netif *netif) {
 
   //    netif_rmii_ethernet_mdio_write(phy_address, LAN8720A_AUTO_NEGO_REG, 0);
 #if 1
-  netif_rmii_ethernet_mdio_write(phy_address, LAN8720A_AUTO_NEGO_REG, 
+  // Advertise 100Base-TX full-duplex only. The PIO RX/TX programs are
+  // hardcoded for 100 Mbps, and our TX program doesn't honor CRS, so
+  // half-duplex (CSMA/CD) would deadlock waiting for clearance.
+  netif_rmii_ethernet_mdio_write(phy_address, LAN8720A_AUTO_NEGO_REG,
 				 LAN8720A_AUTO_NEGO_REG_IEEE802_3
-				 // TODO: the PIO RX and TX are hardcoded to 100Mbps, make it configurable to uncomment this
-				 // | LAN8720A_AUTO_NEGO_REG_10_ABI | LAN8720A_AUTO_NEGO_REG_10_FD_ABI
-				 | LAN8720A_AUTO_NEGO_REG_100_ABI | LAN8720A_AUTO_NEGO_REG_100_FD_ABI
+				 | LAN8720A_AUTO_NEGO_REG_100_FD_ABI
 				 );
 #endif
 
@@ -1303,6 +1400,252 @@ static err_t netif_rmii_ethernet_low_init(struct netif *netif) {
 #endif
 
   return ERR_OK;
+}
+
+// Force a clean PHY link cycle via BCR.PowerDown — the cheapest way
+// to make the upstream switch re-learn our MAC entry. See netif.h for
+// usage notes. Implementation:
+//   1. Write BCR.PowerDown = 1, leaves all other bits (incl. AutoNeg
+//      enable) as the PHY's defaults. This drops link to the upstream
+//      switch within a few hundred microseconds; switch removes our
+//      port from its forwarding table.
+//   2. Sleep ~50 ms so the switch sees a sustained down state. (Most
+//      switches debounce link transitions for 10–50 ms.)
+//   3. Clear BCR.PowerDown. PHY restarts with auto-neg.
+//   4. Poll BSR for link_up + autoneg_done OR PHY_LINK_CYCLE_TIMEOUT_MS.
+//
+// Why this works for the wedge: testing showed `rxu` (unicast frames
+// addressed to our MAC) freezes while `tx` keeps climbing — i.e. our
+// outbound frames are queued by lwIP but the upstream switch isn't
+// sending unicast back to us. The switch's MAC forwarding table has
+// lost our entry. A clean link cycle is the most reliable way to make
+// the switch re-learn: link goes down → switch sees a port-down event
+// → switch removes the entry → link comes back up → switch sees fresh
+// MAC traffic from our gARP burst → re-learns immediately.
+//
+// Side effect note: the PIO RX/TX SMs keep running through the link
+// cycle — when the PHY's link is down, RX_DV stays low so no bits
+// arrive, and any TX bytes we clock just go into the PHY's tristated
+// outputs. That's safe; resuming the link picks up cleanly.
+// 50 ms PowerDown: shortest that reliably triggers a fresh auto-neg
+// on the LAN8720A without inducing extra link-flaps in the rmii
+// driver's BSR poll. We tested 500 ms (today) and found it's
+// counter-productive: the rmii driver's 500 ms poll catches the
+// down state, fires netif_set_link_down → link_callback → which
+// classifies any subsequent up as a settle-flap → triggers more TX
+// SM resets → the netif state machine gets into a feedback cascade
+// of flaps and never completes a clean recovery.
+//
+// 50 ms is shorter than the BSR poll interval, so the netif keeps
+// reporting link=up across the cycle — link_callback's down→up
+// gARP burst doesn't fire on its own. wedge_check_cb compensates
+// by calling etharp_gratuitous + schedule_garp_burst explicitly
+// after the cycle completes.
+#define PHY_LINK_CYCLE_DOWN_MS    50
+#define PHY_LINK_CYCLE_TIMEOUT_MS 2000
+#define PHY_LINK_CYCLE_POLL_MS    20
+void netif_rmii_ethernet_phy_link_cycle(void) {
+    // Clear PowerDown AND set Auto-Neg-Enable + Restart-Auto-Neg
+    // explicitly. Writing BCR with PowerDown set leaves AutoNegEnable
+    // (bit 12) cleared too — the PHY would come back up with link
+    // detected (BSR.bit2=1) but never complete auto-neg
+    // (BSR.bit5=0), and the driver poll gates on both → reports
+    // link-down forever. Setting bit 12 + bit 9 forces a fresh
+    // auto-neg cycle on PowerDown release.
+    const uint16_t bcr_up =
+        LAN8720A_BASIC_CONTROL_REG_AUTO_NEG_ENABLE |
+        LAN8720A_BASIC_CONTROL_REG_REST_AUTO_NEG;
+    printf("[rmii] PHY link cycle: BCR.PowerDown=1\n");
+    netif_rmii_ethernet_mdio_write(phy_address, LAN8720A_BASIC_CONTROL_REG,
+                                   LAN8720A_BASIC_CONTROL_REG_POWER_DOWN);
+    sleep_ms(PHY_LINK_CYCLE_DOWN_MS);
+    printf("[rmii] PHY link cycle: BCR.PowerDown=0 + AutoNegEnable+Restart, polling BSR\n");
+    netif_rmii_ethernet_mdio_write(phy_address, LAN8720A_BASIC_CONTROL_REG, bcr_up);
+
+    uint32_t waited = 0;
+    uint16_t bsr = 0;
+    bool link_up = false, autoneg_done = false;
+    while (waited < PHY_LINK_CYCLE_TIMEOUT_MS) {
+        bsr = netif_rmii_ethernet_mdio_read(phy_address, LAN8720A_BASIC_STATUS_REG);
+        if (bsr != 0xFFFF) {
+            link_up      = (bsr & LAN8720A_BASIC_STATUS_REG_LINK_STATUS) != 0;
+            autoneg_done = (bsr & LAN8720A_BASIC_STATUS_REG_AUTO_NEGO_COMPLETE) != 0;
+            if (link_up && autoneg_done) break;
+        }
+        sleep_ms(PHY_LINK_CYCLE_POLL_MS);
+        waited += PHY_LINK_CYCLE_POLL_MS;
+    }
+    printf("[rmii] PHY link cycle complete: BSR=0x%04x link=%d autoneg=%d after %lu ms\n",
+           bsr, link_up, autoneg_done, (unsigned long)waited);
+}
+
+// Reset just the TX path — see header for contract.
+// Soft-reset the LAN8720A via MDIO (BCR bit 15). See declaration in
+// netif.h for usage notes. Implementation:
+//   1. Stop the PIO TX SM and abort TX DMA — TX must not run while
+//      the PHY is internally resetting; resumes after BCR.15 clears.
+//   2. Write BCR = 0x8000 (RESET=1). The PHY internally resets and
+//      auto-clears bit 15 when done (datasheet: ~500 ms typ, must be
+//      <100 µs but in practice up to ~500 ms with auto-neg restart).
+//   3. Poll BCR until bit 15 clears OR PHY_RESET_BCR_TIMEOUT_MS.
+//   4. Once BCR.15 clears, the PHY restarts auto-neg automatically.
+//      Poll BSR for link_up + autoneg_done OR PHY_RESET_BSR_TIMEOUT_MS.
+//   5. Restore TX SM and re-stage TX DMA chain.
+//
+// Why MDIO soft reset, not nRST pulse: pulsing the hardware reset pin
+// at runtime put the LAN8720A into a state where it stopped responding
+// to MDIO entirely (BSR returned 0xFFFF for >3 s). The strap-pin
+// sampling at deassert is sensitive to the GPIO rise time off the
+// board's pullup; a clean nRST pulse worked at boot, but mid-run
+// it didn't. The BCR.15 soft reset is the PHY's own reset path: it
+// doesn't disturb strap pins, doesn't depend on GPIO timing, and
+// leaves the MDIO machinery completely untouched.
+//
+// "Big hammer" — escalation step when reset_tx_path alone hasn't
+// broken a TX wedge. The PHY's BSR poll sees link=down during reset
+// and link=up once auto-neg completes; that transition trips
+// link_callback, which fires its own gARP burst.
+#define PHY_RESET_BCR_TIMEOUT_MS  600
+#define PHY_RESET_BSR_TIMEOUT_MS  1500
+#define PHY_RESET_POLL_MS         50
+void netif_rmii_ethernet_phy_reset(void) {
+    printf("[rmii] PHY reset: writing BCR=0x8000 (soft reset)\n");
+
+    // Stop TX so we don't clock bits into a PHY that's resetting.
+    pio_sm_set_enabled(PICO_RMII_ETHERNET_PIO, PICO_RMII_ETHERNET_SM_TX, false);
+    dma_channel_abort(tx_dma_chan);
+    dma_channel_abort(tx_chain_chan);
+
+    // Trigger PHY's own reset.
+    netif_rmii_ethernet_mdio_write(phy_address, 0x00 /* BCR */, 0x8000);
+
+    // Poll BCR until RESET (bit 15) auto-clears.
+    uint32_t waited = 0;
+    uint16_t bcr = 0x8000;
+    while (waited < PHY_RESET_BCR_TIMEOUT_MS) {
+        sleep_ms(PHY_RESET_POLL_MS);
+        waited += PHY_RESET_POLL_MS;
+        bcr = netif_rmii_ethernet_mdio_read(phy_address, 0x00 /* BCR */);
+        if (bcr != 0xFFFF && !(bcr & 0x8000)) break;
+    }
+    printf("[rmii] PHY soft reset cleared (BCR=0x%04x) after %lu ms; "
+           "polling BSR for auto-neg\n",
+           bcr, (unsigned long)waited);
+
+    // BCR cleared → the PHY restarts auto-neg with default settings
+    // (auto-neg enable is the default). Wait for link_up + autoneg_done.
+    uint16_t bsr = 0;
+    bool link_up = false, autoneg_done = false;
+    waited = 0;
+    while (waited < PHY_RESET_BSR_TIMEOUT_MS) {
+        bsr = netif_rmii_ethernet_mdio_read(phy_address, 0x01 /* BSR */);
+        if (bsr != 0xFFFF) {
+            link_up      = (bsr & (1 << 2)) != 0;
+            autoneg_done = (bsr & (1 << 5)) != 0;
+            if (link_up && autoneg_done) break;
+        }
+        sleep_ms(PHY_RESET_POLL_MS);
+        waited += PHY_RESET_POLL_MS;
+    }
+    printf("[rmii] PHY reset: BSR=0x%04x link=%d autoneg=%d after %lu ms\n",
+           bsr, link_up, autoneg_done, (unsigned long)waited);
+
+    // Restore TX through the same full-reinit path used after a
+    // bare-TX wedge — runs rmii_ethernet_phy_tx_init under the hood,
+    // which fully re-establishes EXECCTRL, FIFO joining, shift dirs,
+    // pin function, and pin direction (things pio_sm_restart leaves
+    // alone).
+    netif_rmii_ethernet_reset_tx_path();
+
+    printf("[rmii] PHY reset complete; auto-neg restarting\n");
+}
+
+void netif_rmii_ethernet_reset_tx_path(void) {
+  printf("[rmii] resetting TX path: full PIO TX reinit (SM%d, DMA %d/%d)\n",
+         PICO_RMII_ETHERNET_SM_TX, tx_dma_chan, tx_chain_chan);
+
+  // Stop SM + abort both DMA channels so the reinit isn't racing
+  // a stale chain-trigger or in-flight transfer.
+  pio_sm_set_enabled(PICO_RMII_ETHERNET_PIO, PICO_RMII_ETHERNET_SM_TX, false);
+  dma_channel_abort(tx_dma_chan);
+  dma_channel_abort(tx_chain_chan);
+
+  // Full PIO TX SM reinit, NOT pio_sm_restart. Restart leaves
+  // EXECCTRL (STATUS_SEL / STATUS_N), FIFO joining, shift direction,
+  // sideset/out pin assignments, GPIO function and pin direction
+  // untouched — all of which can wedge into bad values where the SM
+  // runs but nothing reaches the wire. The init helper is the only
+  // path that returns every one of those to boot-time known-good.
+  float tx_div = (float)clock_get_hz(clk_sys) / 100e6f;
+  rmii_ethernet_phy_tx_init(PICO_RMII_ETHERNET_PIO,
+                            PICO_RMII_ETHERNET_SM_TX,
+                            tx_sm_offset,
+                            rmii_ethernet_phy_tx_data_offset_tx_start,
+                            PICO_RMII_ETHERNET_TX_PIN,
+                            PICO_RMII_ETHERNET_RETCLK_PIN,
+                            tx_div);
+  // tx_pkt_ptr[]==0 is the chain channel's EOC sentinel ("no commands
+  // pending") — clear it so we don't process stale entries.
+  tx_addr          = 0;
+  tx_curr_pkt_ptr  = 0;
+  for (int i = 0; i < TX_NUM_PTR; i++) tx_pkt_ptr[i] = 0;
+  dma_channel_hw_addr(tx_dma_chan)->al1_ctrl   = 0;
+  dma_channel_hw_addr(tx_chain_chan)->al1_ctrl = 0;
+  dma_channel_configure(
+      tx_dma_chan, &tx_dma_channel_config,
+      ((uint8_t*)&PICO_RMII_ETHERNET_PIO->txf[PICO_RMII_ETHERNET_SM_TX]) + 3,
+      &tx_ring[0],
+      1518, false);
+  dma_channel_configure(
+      tx_chain_chan, &tx_chain_channel_config,
+      &dma_hw->ch[tx_dma_chan].al1_transfer_count_trig,
+      &tx_pkt_ptr[0], 1, false);
+
+  printf("[rmii] TX path reset complete (full PIO reinit)\n");
+}
+
+// Mirror of reset_tx_path for the RX SM. Required after every link
+// down→up: the PIO RX SM ends up phase-shifted relative to the PHY's
+// RX_DV and every subsequent frame fails FCS until the SM is re-init'd
+// via the same path used at boot. pio_sm_restart is NOT enough — it
+// leaves EXECCTRL, FIFO joining, shift direction, sideset/in pin
+// assignments, GPIO function and pin direction untouched.
+void netif_rmii_ethernet_reset_rx_path(void) {
+  printf("[rmii] resetting RX path: full PIO RX reinit (SM%d, DMA %d/%d)\n",
+         PICO_RMII_ETHERNET_SM_RX, rx_dma_chan, rx_chain_chan);
+
+  pio_sm_set_enabled(PICO_RMII_ETHERNET_PIO, PICO_RMII_ETHERNET_SM_RX, false);
+  dma_channel_abort(rx_dma_chan);
+  dma_channel_abort(rx_chain_chan);
+
+#ifdef GENERATE_RMII_CLK
+  float rx_div = (float)clock_get_hz(clk_sys) / 100e6f;
+#else
+  float rx_div = (float)clock_get_hz(clk_sys) / 300e6f;
+#endif
+  rmii_ethernet_phy_rx_init(PICO_RMII_ETHERNET_PIO,
+                            PICO_RMII_ETHERNET_SM_RX,
+                            rx_sm_offset,
+                            PICO_RMII_ETHERNET_RX_PIN,
+                            rx_div);
+
+  rx_curr_pkt_ptr = 0;
+  rx_prev_pkt_ptr = 0;
+
+  dma_channel_hw_addr(rx_dma_chan)->al1_ctrl   = 0;
+  dma_channel_hw_addr(rx_chain_chan)->al1_ctrl = 0;
+  dma_channel_configure(
+      rx_dma_chan, &rx_dma_channel_config,
+      &rx_ring[0],
+      ((uint8_t*)&PICO_RMII_ETHERNET_PIO->rxf[PICO_RMII_ETHERNET_SM_RX]) + 3,
+      RX_BUF_SIZE * 16, false);
+  dma_channel_configure(
+      rx_chain_chan, &rx_chain_channel_config,
+      &dma_hw->ch[rx_dma_chan].ctrl_trig,
+      &rx_ctl_reload, 1, false);
+  dma_channel_start(rx_chain_chan);
+
+  printf("[rmii] RX path reset complete (full PIO reinit)\n");
 }
 
 err_t netif_rmii_ethernet_init(struct netif *netif) {
@@ -1344,16 +1687,28 @@ void netif_rmii_ethernet_poll() {
 
     // Use non-blocking MDIO read to get link status
     deferred_read = netif_rmii_ethernet_mdio_read_nb(phy_address, 1);
-    if (deferred_read != -1) {
-      link_status = (deferred_read & 0x04) >> 2;
-      if (netif_is_link_up(rmii_eth_netif) ^ link_status) {
-	if (link_status) {
-	  // printf("netif_set_link_up\n");
-	  netif_set_link_up(rmii_eth_netif);
-	} else {
-	  // printf("netif_set_link_down\n");
-	  netif_set_link_down(rmii_eth_netif);
-	}
+    if (deferred_read != (uint32_t)-1) {
+      // 0xFFFF = PHY tristated MDIO mid-read (PowerDown, mid-reset, …)
+      // and the external pullup wins. Bit 2 of 0xFFFF is 1, so a naive
+      // read would misreport link=up. Skip and retry on the next poll.
+      if (deferred_read == 0xFFFF) {
+      } else {
+        // Bit 2 (link status) AND bit 5 (auto-neg complete) must BOTH
+        // be set before we declare the link "up". The LAN8720A asserts
+        // bit 2 as soon as it detects a link partner, but its TX
+        // driver stays gated until auto-negotiation has fully resolved
+        // speed/duplex (~1-3 s later). If we set the netif up while
+        // auto-neg is still in progress, lwIP starts transmitting,
+        // the DMA ring fills (PHY won't actually clock bytes out
+        // yet), and the next output() call busy-waits forever inside
+        // the driver — looks identical to a TX wedge from outside.
+        bool link_partner = (deferred_read & 0x04) != 0;     // bit 2
+        bool autoneg_done = (deferred_read & 0x20) != 0;     // bit 5
+        link_status = (link_partner && autoneg_done) ? 1 : 0;
+        if (netif_is_link_up(rmii_eth_netif) ^ link_status) {
+          if (link_status) netif_set_link_up(rmii_eth_netif);
+          else             netif_set_link_down(rmii_eth_netif);
+        }
       }
     }
   }
@@ -1388,15 +1743,45 @@ void netif_rmii_ethernet_poll() {
 					     rx_packet_byte_count,
 					     rx_packet_addr);
 
+    // Classify BEFORE input(), since input() can modify/consume the
+    // pbuf. p->payload starts at the Ethernet header (14 B): dest MAC
+    // [0..5], src MAC [6..11], ethertype [12..13].
+    if (p && p->len >= 14) {
+      const uint8_t *eth = (const uint8_t *)p->payload;
+      bool to_us = (memcmp(eth, rmii_eth_netif->hwaddr, 6) == 0);
+      if (to_us) {
+        g_rmii_rx_to_us++;
+        // IPv4 (0x0800) → check for TCP SYN. Need at least 14 (eth)
+        // + 20 (min IPv4) + 14 (TCP up to flags byte) bytes.
+        uint16_t ethertype = ((uint16_t)eth[12] << 8) | eth[13];
+        if (ethertype == 0x0800 && p->len >= 14 + 20) {
+          const uint8_t *ip = eth + 14;
+          uint8_t ihl = (ip[0] & 0x0f) * 4;
+          uint8_t proto = ip[9];
+          if (proto == 6 /* TCP */ && p->len >= 14 + ihl + 14) {
+            const uint8_t *tcp = ip + ihl;
+            uint8_t flags = tcp[13];
+            if (flags & 0x02 /* SYN */) g_rmii_rx_tcp_syn++;
+          }
+        }
+      }
+    }
+
+    // ethernet_frame_to_pbuf returns 0 on FCS mismatch. Drop here —
+    // lwIP has no FCS check at this layer, so we'd be feeding it
+    // garbage that increments rx_to_us / rx_tcp_syn spuriously.
+    if (rx_len == 0) {
+      g_rmii_rx_crc_errors++;
+      pbuf_free(p);
+      continue;
+    }
+
     if (rmii_eth_netif->input(p, rmii_eth_netif) != ERR_OK) {
       pbuf_free(p);
     }
-
-    // Indicate CRC errors
-    if (rx_len == 0) {
-      printf("*");
-      pbuf_free(p);
-    }
+    // Pure-diagnostic. Bumped after the input() handoff so the count
+    // covers every frame the driver actually delivered to lwIP.
+    g_rmii_rx_frames++;
   }
 
   sys_check_timeouts();
